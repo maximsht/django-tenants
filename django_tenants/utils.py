@@ -4,8 +4,8 @@ from functools import lru_cache, wraps
 from types import ModuleType
 
 from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured, ValidationError
-from django.db import DEFAULT_DB_ALIAS, connection, connections
+from django.core.exceptions import ImproperlyConfigured, PermissionDenied, SuspiciousFileOperation, ValidationError
+from django.db import DEFAULT_DB_ALIAS, connection, connections, transaction
 from django.utils.module_loading import import_string
 
 try:
@@ -94,6 +94,62 @@ def get_type_base_schemas():
             if config.get('BASE_SCHEMA')}
 
 
+def get_reject_existing_schema():
+    """
+    If TENANT_REJECT_EXISTING_SCHEMA, a tenant cannot be created with (or have
+    its schema_name changed to) the name of a schema that already exists in the
+    database. Off by default, so that a tenant can still be created for a schema
+    that exists already, e.g. one restored from a backup.
+    """
+    return getattr(settings, 'TENANT_REJECT_EXISTING_SCHEMA', False)
+
+
+def get_current_schema_name():
+    """The schema the tenant database connection is on, or None if the
+    connection isn't tenant-aware."""
+    return getattr(connections[get_tenant_database_alias()], 'schema_name', None)
+
+
+def check_tenant_data_change_allowed(schema_name, what):
+    """
+    Tenant and domain rows live in the public schema, but can be reached from
+    a tenant's own site (for example through an admin). Only allow changing
+    a tenant's rows from the public schema or from that tenant's own schema,
+    so one tenant can't delete another or take over its domains.
+    """
+    current = get_current_schema_name()
+    if current is None or current == get_public_schema_name() or current == schema_name:
+        return
+    raise PermissionDenied(
+        "Can't %s tenant '%s' from the schema '%s'. Tenants and their domains "
+        "can only be changed from the public schema or the tenant's own schema."
+        % (what, schema_name, current))
+
+
+def check_new_schema_name_shape(schema_name):
+    """
+    Rejects a new schema name starting with '-', which a command line would
+    read as an option. Applied to new names only, so existing tenants with
+    such names keep working.
+    """
+    if schema_name.startswith('-'):
+        raise ValidationError("The schema name '%s' cannot start with '-'." % schema_name)
+
+
+def get_reserved_schema_names():
+    """
+    Lower-cased names of schemas that are never a tenant's: PostgreSQL's
+    information_schema and the shared schemas in PG_EXTRA_SEARCH_PATHS. A tenant
+    given one of these names would take over that schema -- read its tables,
+    and drop it when deleted. pg_* names are rejected by the schema name
+    validator. The public schema name is not reserved, because the public
+    tenant itself is created with it; once that row exists the uniqueness
+    check stops another tenant taking the name.
+    """
+    extra = getattr(settings, 'PG_EXTRA_SEARCH_PATHS', [])
+    return {'information_schema'} | {name.lower() for name in extra}
+
+
 def get_creation_fakes_migrations():
     """
     If TENANT_CREATION_FAKES_MIGRATIONS, tenants will be created by cloning an
@@ -134,6 +190,24 @@ def get_tenant_migration_order():
     return getattr(settings, 'TENANT_MIGRATION_ORDER', None)
 
 
+def _previous_tenants(connection):
+    """
+    The tenants to restore when leaving schema_context(), tenant_context() or
+    ``with tenant:``. Kept on the connection, which is per thread, rather than
+    on the context manager or tenant instance: an instance can be shared by
+    nested calls (e.g. when used as a decorator) and by threads.
+    """
+    return connection.__dict__.setdefault('_django_tenants_previous_tenants', [])
+
+
+def _restore_previous_tenant(connection):
+    previous_tenant = _previous_tenants(connection).pop()
+    if previous_tenant is None:
+        connection.set_schema_to_public()
+    else:
+        connection.set_tenant(previous_tenant)
+
+
 class schema_context(ContextDecorator):
     # Please do not try and merge this with tenant_context as they are not the same. As pointed out in #501
     def __init__(self, *args, **kwargs):
@@ -142,15 +216,16 @@ class schema_context(ContextDecorator):
         super().__init__()
 
     def __enter__(self):
-        self.connection = connections[self.database]
-        self.previous_tenant = connection.tenant
-        self.connection.set_schema(self.schema_name)
+        # The tenant to restore is the one on the connection being switched,
+        # not on the default connection.
+        self.connection = connection = connections[self.database]
+        # previous_tenant is kept for subclasses; restoring uses the stack.
+        self.previous_tenant = previous_tenant = connection.tenant
+        connection.set_schema(self.schema_name)
+        _previous_tenants(connection).append(previous_tenant)
 
     def __exit__(self, *exc):
-        if self.previous_tenant is None:
-            self.connection.set_schema_to_public()
-        else:
-            self.connection.set_tenant(self.previous_tenant)
+        _restore_previous_tenant(connections[self.database])
 
 
 class tenant_context(ContextDecorator):
@@ -161,15 +236,16 @@ class tenant_context(ContextDecorator):
         super().__init__()
 
     def __enter__(self):
-        self.connection = connections[self.database]
-        self.previous_tenant = connection.tenant
-        self.connection.set_tenant(self.tenant)
+        # The tenant to restore is the one on the connection being switched,
+        # not on the default connection.
+        self.connection = connection = connections[self.database]
+        # previous_tenant is kept for subclasses; restoring uses the stack.
+        self.previous_tenant = previous_tenant = connection.tenant
+        connection.set_tenant(self.tenant)
+        _previous_tenants(connection).append(previous_tenant)
 
     def __exit__(self, *exc):
-        if self.previous_tenant is None:
-            self.connection.set_schema_to_public()
-        else:
-            self.connection.set_tenant(self.previous_tenant)
+        _restore_previous_tenant(connections[self.database])
 
 
 def clean_tenant_url(url_string):
@@ -256,7 +332,7 @@ def schema_rename(tenant, new_schema_name, database=get_tenant_database_alias(),
     """
     This renames a schema to a new name. It checks to see if it exists first
     """
-    from django_tenants.postgresql_backend.base import is_valid_schema_name
+    from django_tenants.postgresql_backend.base import PGSQL_MAX_IDENTIFIER_BYTES, is_valid_schema_name
     _connection = connections[database]
     cursor = _connection.cursor()
 
@@ -266,13 +342,43 @@ def schema_rename(tenant, new_schema_name, database=get_tenant_database_alias(),
         raise ValidationError("New schema name already exists")
     if not is_valid_schema_name(new_schema_name):
         raise ValidationError("Invalid string used for the schema name.")
-    sql = 'ALTER SCHEMA {0} RENAME TO {1}'.format(quote_schema_name(tenant.schema_name),
+    check_new_schema_name_shape(new_schema_name)
+    # The old name is interpolated too. Only its length matters here --
+    # quote_schema_name() escapes it, and renaming is how a tenant with a name
+    # that is no longer allowed (e.g. containing '/') is recovered -- but a name
+    # over 63 bytes is truncated by PostgreSQL and could rename another
+    # tenant's schema.
+    if len(tenant.schema_name.encode('utf-8', 'surrogatepass')) > PGSQL_MAX_IDENTIFIER_BYTES:
+        raise ValidationError("The current schema name is longer than 63 bytes and cannot be renamed safely.")
+    # Checked here, before ALTER SCHEMA, rather than left to tenant.save():
+    # by then the schema would already have been renamed. Neither name may be
+    # reserved or the public schema's: renaming one of those away would move a
+    # schema that isn't the tenant's own (and let it be dropped afterwards).
+    reserved = get_reserved_schema_names()
+    for name in (tenant.schema_name, new_schema_name):
+        if name == get_public_schema_name() or name.lower() in reserved:
+            raise ValidationError("The schema name '%s' is reserved." % name)
+    old_schema_name = tenant.schema_name
+    sql = 'ALTER SCHEMA {0} RENAME TO {1}'.format(quote_schema_name(old_schema_name),
                                                   quote_schema_name(new_schema_name))
-    cursor.execute(sql)
-    cursor.close()
-    tenant.schema_name = new_schema_name
-    if save:
-        tenant.save()
+    # Rename the schema and save the row together, so a failed save can't
+    # leave the row naming a schema that no longer exists.
+    try:
+        with transaction.atomic(using=database):
+            cursor.execute(sql)
+            cursor.close()
+            tenant.schema_name = new_schema_name
+            # The new schema now exists because we just renamed it, which is
+            # not the "already exists" TENANT_REJECT_EXISTING_SCHEMA guards
+            # against -- that was checked above, before the rename. Recorded
+            # by name so it also covers a caller's own save after save=False.
+            tenant._renamed_to_schema_name = new_schema_name
+            if save:
+                tenant.save()
+    except Exception:
+        tenant.schema_name = old_schema_name
+        tenant.__dict__.pop('_renamed_to_schema_name', None)
+        raise
 
 
 @lru_cache(maxsize=128)
@@ -319,12 +425,23 @@ def parse_tenant_config_path(config_path):
 
     :return: The formatted string containing the schema name
     """
+    schema_name = connection.schema_name
+    # The schema name becomes a path component, so it must not be able to
+    # escape the configured directory (e.g. '../other_tenant').
+    # is_valid_schema_name() already rejects these; check again here so the
+    # path is safe even if a tenant row bypassed model validation.
+    # On Windows, 'D:x' resets the drive and 'victim.' / 'victim ' resolve to
+    # 'victim', so those are rejected there too.
+    if (not schema_name or schema_name in ('.', '..') or any(c in schema_name for c in ('/', '\\', '\x00'))
+            or (os.name == 'nt' and (':' in schema_name or schema_name[-1] in '. '))):
+        raise SuspiciousFileOperation(
+            "Schema name %r cannot be used as a path component." % schema_name)
     try:
         # Insert schema name
-        return config_path % connection.schema_name
+        return config_path % schema_name
     except (TypeError, ValueError):
         # No %s in string; append schema name at the end
-        return os.path.join(config_path, connection.schema_name)
+        return os.path.join(config_path, schema_name)
 
 
 def validate_extra_extensions():

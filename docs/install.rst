@@ -68,7 +68,9 @@ Admin Support
 =========================
 TenantAdminMixin is available in order to register the tenant model.
 Here's an example (following the example above), we want to register the ``Client`` model, so we create a related admin class ``ClientAdmin``.
-The mixin disables save and delete buttons when not in the current or public tenant (preventing Exceptions).
+On the public schema the mixin changes nothing. In an admin reached through a tenant's own site, it lists only that tenant, and doesn't allow adding tenants or deleting any tenant but the current one; save and delete buttons are disabled for other tenants.
+
+Whatever the admin allows, the tenant and domain models themselves refuse, from a tenant's schema, to delete another tenant or to add, change, move or delete another tenant's domains (raising ``PermissionDenied``). Changes like these are only possible from the public schema or the tenant's own schema. ``QuerySet.update()``, ``bulk_create()``, ``bulk_update()`` and related managers' ``add()`` / ``set()`` (which use ``update()``) bypass these checks, as they bypass ``save()``. A tenant can still add to itself any domain no other tenant has; restrict that in your own forms if tenants shouldn't choose hostnames. Ideally, only register the tenant and domain models in an admin served on the public schema.
 
 .. code-block:: python
 
@@ -256,6 +258,15 @@ Optional Settings
     The name of the schema to use as a template for creating new tenants. Only used when ``TENANT_CREATION_FAKES_MIGRATIONS`` is enabled.
 
     With multi-types tenants each type can name a template of its own, under ``TENANT_TYPES[type]['BASE_SCHEMA']``, and the types that don't fall back to this setting. See :ref:`multi-types-base-schema`.
+
+
+.. attribute:: TENANT_REJECT_EXISTING_SCHEMA
+
+    :Default: ``False``
+
+    If ``True``, a tenant cannot be created with, or have its ``schema_name`` changed to, the name of a schema that already exists in the database (compared ignoring case). Turn this on if users can choose or influence schema names, so a new tenant can never take over an existing schema. The public schema name is the exception, since the public tenant is created with it; keep it out of user-chosen names (django-tenants never drops or renames the public schema through a tenant). Leave it off if you deliberately create tenants for schemas that already exist, for example ones restored from a backup.
+
+    ``information_schema`` and the schemas in ``PG_EXTRA_SEARCH_PATHS`` are always rejected, whatever this setting. See :doc:`security`.
 
 
 .. attribute:: TENANT_SYNC_ROUTER
